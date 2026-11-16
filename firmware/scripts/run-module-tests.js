@@ -37,6 +37,17 @@ const DISPLAY_BASE = 100 + (process.pid % 1000)
 // hands its .so to the first one and exits 0. A private bus per test keeps
 // concurrent simulators (and any mcsim the user has open) independent.
 const HAS_DBUS_RUN_SESSION = spawnSync('dbus-run-session', ['--version'], { stdio: 'ignore' }).status === 0
+const DBUS_CONFIG = process.env.STACKCHAN_MODULE_TEST_DBUS_CONFIG
+if (DBUS_CONFIG !== undefined) {
+  if (!DBUS_CONFIG || !existsSync(DBUS_CONFIG) || !statSync(DBUS_CONFIG).isFile()) {
+    console.error('STACKCHAN_MODULE_TEST_DBUS_CONFIG must name an existing configuration file.')
+    process.exit(1)
+  }
+  if (!HAS_DBUS_RUN_SESSION) {
+    console.error('STACKCHAN_MODULE_TEST_DBUS_CONFIG requires dbus-run-session.')
+    process.exit(1)
+  }
+}
 
 const MODDABLE = process.env.MODDABLE
 if (!MODDABLE) {
@@ -247,7 +258,10 @@ async function runSimulator({ binDir, port, logServer, display, configHome }) {
     let stdout = ''
     let stderr = ''
     const xvfbCommand = ['xvfb-run', '-n', String(display), simulator, join(binDir, 'mc.so')]
-    const [command, ...args] = HAS_DBUS_RUN_SESSION ? ['dbus-run-session', '--', ...xvfbCommand] : xvfbCommand
+    const dbusOptions = DBUS_CONFIG === undefined ? [] : [`--config-file=${DBUS_CONFIG}`]
+    const [command, ...args] = HAS_DBUS_RUN_SESSION
+      ? ['dbus-run-session', ...dbusOptions, '--', ...xvfbCommand]
+      : xvfbCommand
     const child = spawn(command, args, {
       cwd: firmwareRoot,
       detached: true,
@@ -259,6 +273,7 @@ async function runSimulator({ binDir, port, logServer, display, configHome }) {
         // runs it from there; concurrent instances sharing the default
         // ~/.config would overwrite each other's mapped archive (SIGBUS).
         XDG_CONFIG_HOME: configHome,
+        GDK_BACKEND: 'x11',
         // Keep the private session bus from auto-spawning accessibility,
         // gvfs, and portal daemons per test.
         NO_AT_BRIDGE: '1',

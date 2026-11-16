@@ -36,9 +36,13 @@ net.createServer(socket => socket.on('data', bytes => process.stdout.write(bytes
   executable(
     join(bin, 'dbus-run-session'),
     `
+if (process.env.STACKCHAN_FIXTURE_DBUS_UNAVAILABLE) process.exit(1);
 if (process.argv.includes('--version')) process.exit(0);
 const {spawn} = require('node:child_process');
-const child = spawn(process.argv[3], process.argv.slice(4), {stdio:'inherit'});
+const args = process.argv.slice(2);
+require('node:fs').writeFileSync(process.env.STACKCHAN_FIXTURE_DBUS_ARGS, JSON.stringify(args));
+const command = args.indexOf('--') + 1;
+const child = spawn(args[command], args.slice(command + 1), {stdio:'inherit'});
 child.on('exit', (code, signal) => process.exit(code ?? 1));
 `,
   )
@@ -58,6 +62,7 @@ const args = process.argv.slice(2);
 const manifest = args.at(-1), name = path.basename(path.dirname(manifest));
 const output = args[args.indexOf('-o')+1];
 const tmp = path.join(output, 'tmp/lin/mc/debug', name), bin = path.join(output, 'bin/lin/mc/debug', name);
+fs.writeFileSync(process.env.STACKCHAN_FIXTURE_BUILD_STARTED, 'started');
 ${buildSource}
 fs.mkdirSync(tmp, {recursive:true}); fs.mkdirSync(bin, {recursive:true});
 fs.writeFileSync(path.join(tmp, 'makefile'), 'BIN_DIR = ' + bin + '\\n');
@@ -87,7 +92,10 @@ const socket = net.connect(+process.env.XSBUG_PORT, process.env.XSBUG_HOST, () =
           STACKCHAN_MODULE_TEST_TIMEOUT_MS: '1500',
           STACKCHAN_MODULE_TEST_BUILD_TIMEOUT_MS: '1000',
           STACKCHAN_MODULE_TEST_LOG_DIR: join(root, 'logs'),
+          STACKCHAN_MODULE_TEST_DBUS_CONFIG: undefined,
           STACKCHAN_FIXTURE_PID: join(root, 'pid'),
+          STACKCHAN_FIXTURE_DBUS_ARGS: join(root, 'dbus-args.json'),
+          STACKCHAN_FIXTURE_BUILD_STARTED: join(root, 'build-started'),
           ...extra,
         },
         encoding: 'utf8',
@@ -111,6 +119,58 @@ const socket = net.connect(+process.env.XSBUG_PORT, process.env.XSBUG_HOST, () =
 }
 
 const linuxOnly = { skip: process.platform !== 'linux' }
+
+test('runner forwards a private bus configuration as one argument and selects the Xvfb backend', linuxOnly, () => {
+  const f = runnerFixture(`
+if (process.env.GDK_BACKEND !== 'x11') throw new Error('Simulator selected the inherited desktop backend');
+socket.write('${pass}\\n');
+`)
+  try {
+    const config = join(f.root, 'private session config.conf')
+    writeFileSync(config, '<busconfig/>')
+    const result = f.run({ STACKCHAN_MODULE_TEST_DBUS_CONFIG: config, GDK_BACKEND: 'wayland' })
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    const args = JSON.parse(readFileSync(join(f.root, 'dbus-args.json'), 'utf8'))
+    assert.deepEqual(args.slice(0, 3), [`--config-file=${config}`, '--', 'xvfb-run'])
+    assert.match(result.stdout, /All Moddable test manifests passed/)
+  } finally {
+    f.close()
+  }
+})
+
+test('runner keeps the default private-session invocation without a selected configuration', linuxOnly, () => {
+  const f = runnerFixture(`socket.write('${pass}\\n');`)
+  try {
+    const result = f.run()
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    const args = JSON.parse(readFileSync(join(f.root, 'dbus-args.json'), 'utf8'))
+    assert.deepEqual(args.slice(0, 2), ['--', 'xvfb-run'])
+  } finally {
+    f.close()
+  }
+})
+
+test('runner rejects an invalid explicit bus configuration or missing launcher before building', linuxOnly, () => {
+  const f = runnerFixture(`socket.write('${pass}\\n');`)
+  try {
+    const config = join(f.root, 'session.conf')
+    writeFileSync(config, '<busconfig/>')
+    for (const extra of [
+      { STACKCHAN_MODULE_TEST_DBUS_CONFIG: '' },
+      { STACKCHAN_MODULE_TEST_DBUS_CONFIG: join(f.root, 'missing.conf') },
+      { STACKCHAN_MODULE_TEST_DBUS_CONFIG: f.root },
+      { STACKCHAN_MODULE_TEST_DBUS_CONFIG: config, STACKCHAN_FIXTURE_DBUS_UNAVAILABLE: '1' },
+    ]) {
+      const result = f.run(extra)
+      assert.equal(result.status, 1, result.stdout + result.stderr)
+      assert.match(result.stderr, /STACKCHAN_MODULE_TEST_DBUS_CONFIG/)
+      assert.equal(existsSync(join(f.root, 'build-started')), false)
+      assert.equal(existsSync(join(f.root, 'dbus-args.json')), false)
+    }
+  } finally {
+    f.close()
+  }
+})
 
 test('normal runner waits for asynchronous completion and rejects diagnostics, FAIL and early exit', linuxOnly, () => {
   for (const [source, status, reason] of [
